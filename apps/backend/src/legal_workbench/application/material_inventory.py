@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path, PurePosixPath
 from typing import Protocol
 
 from legal_workbench.application.token_budget import (
     DeterministicTokenEstimator,
     KnowledgeBudget,
+    split_text_for_token_budget,
 )
 from legal_workbench.domain.documents import ExtractedDocument
 from legal_workbench.domain.enums import DocumentExtractionStatus
@@ -41,6 +43,9 @@ class MaterialInventory:
     option_a_tokens_per_agent_run: int
     option_b_tokens_per_agent_run: int
     tokens_saved_per_agent_run: int
+    unique_chunk_count: int
+    largest_chunk_tokens: int
+    budgeted_token_upper_bound: int
 
 
 class MaterialInventoryService:
@@ -74,6 +79,7 @@ class MaterialInventoryService:
         unique_tokens = 0
         category_tokens: dict[str, int] = {}
         extracted_by_sha: dict[str, tuple[bool, int, int]] = {}
+        unique_chunks: dict[str, int] = {}
         for candidate in scan.files:
             if not candidate.supported:
                 unsupported += 1
@@ -101,6 +107,16 @@ class MaterialInventoryService:
                 extracted_by_sha[candidate.content_sha256] = extracted_summary
                 if extracted_summary[0]:
                     unique_tokens += extracted_summary[2]
+                    for segment in extracted.segments:
+                        for piece in split_text_for_token_budget(
+                            segment.content,
+                            max_tokens=retrieval_budget.max_single_chunk_tokens,
+                            estimator=self._estimator,
+                        ):
+                            fingerprint = sha256(piece.text.encode()).hexdigest()
+                            unique_chunks[fingerprint] = max(
+                                unique_chunks.get(fingerprint, 0), piece.estimated_token_count
+                            )
             success, character_count, token_count = extracted_summary
             if not success:
                 unparseable += 1
@@ -132,6 +148,12 @@ class MaterialInventoryService:
             option_a_tokens_per_agent_run=raw_tokens,
             option_b_tokens_per_agent_run=option_b,
             tokens_saved_per_agent_run=raw_tokens - option_b,
+            unique_chunk_count=len(unique_chunks),
+            largest_chunk_tokens=max(unique_chunks.values(), default=0),
+            budgeted_token_upper_bound=min(
+                retrieval_budget.max_tokens,
+                sum(sorted(unique_chunks.values(), reverse=True)[:retrieval_budget.max_chunks]),
+            ),
         )
 
 

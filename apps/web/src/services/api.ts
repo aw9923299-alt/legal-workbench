@@ -24,6 +24,9 @@ import type {
   WorkItemDependency,
   WorkItemStatus,
   SystemHealth,
+  DataBoundaries,
+  AuditEventFilters,
+  AuditEventPage,
   SetupStatus,
   SetupActionResult,
   CodexCheckRequested,
@@ -487,6 +490,18 @@ export const legalApi = {
 
   getSystemHealth(): Promise<SystemHealth> {
     return request('/system/health');
+  },
+
+  getDataBoundaries(signal?: AbortSignal): Promise<DataBoundaries> {
+    return request('/system/data-boundaries', { signal });
+  },
+
+  listAuditEvents(filters: AuditEventFilters & { limit: number; offset: number }, signal?: AbortSignal): Promise<AuditEventPage> {
+    const params = new URLSearchParams();
+    for (const [name, value] of Object.entries(filters)) {
+      if (value !== undefined && value !== '') params.set(name, String(value));
+    }
+    return request(`/system/audit-events?${params}`, { signal });
   },
 
   getSetupStatus(): Promise<SetupStatus> {

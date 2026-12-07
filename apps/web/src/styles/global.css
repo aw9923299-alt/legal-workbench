@@ -681,3 +681,31 @@ button { cursor: pointer; }
   .matter-action-modal .ant-modal-footer { flex: none; margin-top: 12px; }
   .matter-action-modal .ant-modal-footer .ant-btn { min-height: 44px; }
 }
+
+.security-snapshots { display: grid; gap: 12px; }
+.security-snapshots .ant-card, .security-audit-card { min-width: 0; }
+.security-snapshots .ant-descriptions-item-content,
+.security-audit-card .ant-descriptions-item-content { overflow-wrap: anywhere; }
+.security-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
+.security-tags .ant-tag { margin-inline-end: 0; white-space: normal; }
+.security-tag-row { display: flex; flex-wrap: wrap; gap: 6px 12px; margin-top: 10px; }
+.security-snapshots .security-tags + .ant-descriptions { margin-top: 12px; }
+.security-audit-form { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0 12px; }
+.security-audit-form .ant-form-item { min-width: 0; margin-bottom: 12px; }
+.security-audit-actions { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 8px; }
+.security-loading { display: flex; gap: 8px; align-items: center; padding: 16px 0; }
+.security-event-list { list-style: none; margin: 12px 0; padding: 0; }
+.security-event-list li { display: grid; gap: 4px; border-top: 1px solid #e8ebf0; padding: 12px 0; overflow-wrap: anywhere; }
+.security-event-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.security-event-list summary { cursor: pointer; color: #315f8f; width: fit-content; }
+.security-event-list pre { padding: 12px; background: #f5f7fa; border-radius: 6px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.security-audit-card .ant-alert, .security-audit-card .ant-pagination { margin-top: 12px; }
+@media (max-width: 900px) { .security-audit-form { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 480px) {
+  .security-audit-form { grid-template-columns: 1fr; }
+  .security-snapshots .ant-card-body, .security-audit-card .ant-card-body { padding: 14px; }
+  .security-audit-form .ant-select-selector, .security-audit-form input,
+  .security-audit-actions .ant-btn, .security-event-list summary { min-height: 44px; }
+  .security-event-list summary { padding-block: 10px; }
+  .security-audit-card .ant-pagination .ant-pagination-total-text { width: 100%; }
+}

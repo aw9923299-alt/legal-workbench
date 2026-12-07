@@ -129,6 +129,11 @@ POST /api/v1/feishu/messages/:messageId/attachments/:attachmentId/analysis-autho
 
 手动安全停机期间，`lastBackupStatus` 为 `paused`，`lastBackupAt` 保留最近成功备份时间。健康接口的 `components.backup` 说明暂停原因：最近成功文件有效且在配置的最大备份间隔内时为 `normal`，缺失、无效或超期时为 `degraded`，详情区分对应原因。
 
+`GET /api/v1/system/data-boundaries` 与 `GET /api/v1/system/audit-events` 使用现有会话认证（匿名请求为 401），返回 `Cache-Control: no-store`。两者只读，不执行凭证刷新、任务恢复或外发。
+
+- `data-boundaries` 返回 `accessAndScopes`（当前 Actor、环境、飞书开关及模式、按状态统计的群聊范围和个人授权、外发开关）、`syncAndQueueHealth`（组件状态、Outbox 待投递及未重排死信、Agent 待恢复、备份及唤醒时间）、`retentionAndGates`（备份及运行留存、磁盘/附件/导入阈值、三层检索预算与集成开关）、`auditSummary`（总数、最新时间和聚合类型）。指标不可读时使用 `null` 或不可用状态，不用零代替。聚合不返回凭证引用、身份明细或宿主路径。
+- `audit-events` 支持 `limit`（1–100，默认 20）、`offset`（默认 0）、`aggregateType`、`eventType`、`actorId`、`correlationId`。过滤参数为区分大小写的精确匹配，可组合。返回 `{ total, items }`，按 `createdAt DESC, id DESC` 排序。每项包含 `id`、`aggregateType`、`aggregateId`、`eventType`、`actorId`、`actorSource`、`correlationId`、`createdAt` 和 `payload`。响应对嵌套对象和数组中的敏感键值递归替换为 `[REDACTED]`，并遮蔽可识别的绝对路径及凭证字符串。原审计事件不改写。
+
 ## 4. 消息候选接口
 
 ```http

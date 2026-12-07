@@ -90,6 +90,7 @@ class Settings(BaseSettings):
     setup_secret_root: str = "/data/local-secrets"
     operations_state_root: str = "/data/operations"
     backup_root: str = "/data/backups"
+    backup_retention_days: int = 14
     backup_max_age_hours: int = 36
     minimum_disk_free_bytes: int = 5 * 1024 * 1024 * 1024
     codex_run_retention_days: int = 14
@@ -184,7 +185,9 @@ class Settings(BaseSettings):
             raise ValueError("Development actor headers cannot be enabled in production.")
         if not 0 <= self.message_analysis_manual_review_threshold <= 1:
             raise ValueError("Message analysis manual-review threshold must be between 0 and 1.")
-        if self.backup_max_age_hours < 1 or self.codex_run_retention_days < 1:
+        if min(
+            self.backup_max_age_hours, self.backup_retention_days, self.codex_run_retention_days
+        ) < 1:
             raise ValueError("Backup age and Codex retention settings must be positive.")
         if self.minimum_disk_free_bytes < 0:
             raise ValueError("Minimum disk free bytes cannot be negative.")

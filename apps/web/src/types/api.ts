@@ -939,3 +939,66 @@ export interface ApiErrorPayload {
   };
   detail?: string;
 }
+
+export interface DataBoundaries {
+  accessAndScopes: {
+    actorId: string;
+    actorSource: string;
+    environment: string;
+    enableRealFeishu: boolean;
+    enableExternalSend: boolean;
+    feishuEventSource: string;
+    feishuReceiveDirectMessages: boolean;
+    feishuGroupMentionsOnly: boolean;
+    feishuConfiguredGroupAllMessages: boolean;
+    feishuGroupScopeCounts: Record<string, number>;
+    feishuPersonalAuthorizationCounts: Record<string, number>;
+  };
+  syncAndQueueHealth: {
+    observedAt: string;
+    components: Record<string, string>;
+    outboxPending: number | null;
+    outboxDeadLetters: number | null;
+    pendingRecovery: number | null;
+    lastBackupAt: string | null;
+    lastBackupStatus: string | null;
+    lastWakeCheckAt: string | null;
+  };
+  retentionAndGates: {
+    backupRetentionDays: number;
+    backupMaxAgeHours: number;
+    codexRunRetentionDays: number;
+    attachmentQuotaBytes: number;
+    minimumDiskFreeBytes: number;
+    knowledgeImportMaxFileBytes: number;
+    knowledgeBudget: { maxChunks: number; maxTokens: number; maxSingleChunkTokens: number };
+    enableRealFeishu: boolean;
+    enableRealCodex: boolean;
+    enableExternalSend: boolean;
+  };
+  auditSummary: { total: number; latestAt: string | null; aggregateTypes: string[] };
+}
+
+export interface AuditEventFilters {
+  aggregateType?: string;
+  eventType?: string;
+  actorId?: string;
+  correlationId?: string;
+}
+
+export interface AuditEventRecord {
+  id: string;
+  aggregateType: string;
+  aggregateId: string;
+  eventType: string;
+  actorId: string;
+  actorSource: string;
+  correlationId: string;
+  createdAt: string;
+  payload: Record<string, unknown>;
+}
+
+export interface AuditEventPage {
+  total: number;
+  items: AuditEventRecord[];
+}
