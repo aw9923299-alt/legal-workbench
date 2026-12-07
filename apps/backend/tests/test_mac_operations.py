@@ -18,6 +18,7 @@ import scripts.smoke_test_codex_triage as triage_smoke
 import scripts.smoke_test_downstream_loop as downstream_smoke
 import yaml
 from scripts.legal_workbench_ops import (
+    BackupResult,
     CommandResult,
     OpsConfig,
     SubprocessRunner,
@@ -32,6 +33,11 @@ from scripts.smoke_test_downstream_loop import run as run_downstream_smoke
 from legal_workbench.infrastructure.system_status import SystemStatusService
 
 NOW = datetime(2026, 8, 3, 8, 30, tzinfo=UTC)
+PG_DUMP_COMMAND = (
+    "docker", "compose", "exec", "-T", "postgres", "pg_dump",
+    "-U", "legal_workbench", "--format=custom", "--no-owner", "--no-acl",
+    "legal_workbench",
+)
 
 
 class RecordingRunner:
@@ -322,25 +328,10 @@ def test_backup_is_nonempty_atomic_and_prunes_only_expired_dumps(tmp_path: Path)
     os.utime(old, ((NOW - timedelta(days=40)).timestamp(),) * 2)
     os.utime(current, ((NOW - timedelta(days=2)).timestamp(),) * 2)
 
-    dump_runner = RecordingRunner()
-    dump_runner.outputs = {
-        (
-            "docker",
-            "compose",
-            "exec",
-            "-T",
-            "postgres",
-            "pg_dump",
-            "-U",
-            "legal_workbench",
-            "--format=custom",
-            "--no-owner",
-            "--no-acl",
-            "legal_workbench",
-        ): "PGDMPok"
-    }
+    dump_runner = RecordingRunner({PG_DUMP_COMMAND: "PGDMPok"})
     result = backup_postgres(cfg, runner=dump_runner, now=lambda: NOW)
 
+    assert isinstance(result, BackupResult)
     assert result.path.exists()
     assert result.path.read_bytes() == b"PGDMPok"
     assert not old.exists()
@@ -352,6 +343,98 @@ def test_backup_is_nonempty_atomic_and_prunes_only_expired_dumps(tmp_path: Path)
     assert metadata["sha256"] == result.sha256
     assert result.path.stat().st_mode & 0o777 == 0o600
     assert (cfg.state_root / "operations.jsonl").stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("previous_state", ["succeeded", "failed", "paused", "absent"])
+def test_backup_cli_pauses_without_running_docker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    previous_state: str,
+) -> None:
+    cfg = config(tmp_path)
+    cfg.state_root.mkdir()
+    (cfg.state_root / "intake-paused.json").write_text('{"paused":true}')
+    status_path = cfg.state_root / "backup-status.json"
+    previous_success = {
+        "lastSuccessfulAt": (NOW - timedelta(days=1)).isoformat(),
+        "lastSuccessfulFileName": "legal-workbench-20260802T083000Z.dump",
+        "lastSuccessfulSizeBytes": 100,
+        "lastSuccessfulSha256": "a" * 64,
+    }
+    if previous_state == "succeeded":
+        status_path.write_text(json.dumps({
+            "status": "succeeded",
+            "completedAt": previous_success["lastSuccessfulAt"],
+            "fileName": previous_success["lastSuccessfulFileName"],
+            "sizeBytes": previous_success["lastSuccessfulSizeBytes"],
+            "sha256": previous_success["lastSuccessfulSha256"],
+        }))
+    elif previous_state != "absent":
+        status_path.write_text(json.dumps({"status": previous_state, **previous_success}))
+
+    runner = RecordingRunner()
+    monkeypatch.setattr(operations, "default_config", lambda _: cfg)
+    monkeypatch.setattr(operations, "SubprocessRunner", lambda _: runner)
+    assert operations.main(["backup"]) == 0
+
+    response = json.loads(capsys.readouterr().out)
+    assert response["status"] == "paused"
+    assert response["reason"] == "MANUAL_SAFE_STOP"
+    assert datetime.fromisoformat(response["pausedAt"]).utcoffset() == timedelta(0)
+    assert runner.commands == []
+    assert {file.name for file in cfg.backup_root.iterdir()} == {".backup.lock"}
+    assert json.loads(status_path.read_text()) == {
+        "status": "paused",
+        "reason": "MANUAL_SAFE_STOP",
+        "pausedAt": response["pausedAt"],
+        **(previous_success if previous_state != "absent" else {}),
+    }
+    assert status_path.stat().st_mode & 0o777 == 0o600
+    assert [
+        json.loads(line) for line in (cfg.state_root / "operations.jsonl").read_text().splitlines()
+    ] == [{"event": "backup", "reason": "MANUAL_SAFE_STOP", "status": "paused"}]
+
+
+@pytest.mark.parametrize(
+    "marker", [b"{broken", b"\xff", b'{"paused":false}', b'{"paused":1}', b"[]", "symlink"]
+)
+def test_backup_does_not_skip_for_invalid_pause_marker(
+    tmp_path: Path, marker: bytes | str
+) -> None:
+    cfg = config(tmp_path)
+    cfg.state_root.mkdir()
+    marker_path = cfg.state_root / "intake-paused.json"
+    if isinstance(marker, bytes):
+        marker_path.write_bytes(marker)
+    else:
+        target = tmp_path / "other.json"
+        target.write_text('{"paused":true}')
+        marker_path.symlink_to(target)
+    runner = RecordingRunner({PG_DUMP_COMMAND: "PGDMPok"})
+
+    backup_postgres(cfg, runner=runner, now=lambda: NOW)
+
+    assert runner.commands == [PG_DUMP_COMMAND]
+    assert json.loads((cfg.state_root / "backup-status.json").read_text())["status"] == "succeeded"
+
+
+def test_backup_resumes_after_manual_stop_marker_is_removed(tmp_path: Path) -> None:
+    cfg = config(tmp_path)
+    cfg.state_root.mkdir()
+    marker = cfg.state_root / "intake-paused.json"
+    marker.write_text('{"paused":true}')
+    runner = RecordingRunner({PG_DUMP_COMMAND: "PGDMPok"})
+    status_path = cfg.state_root / "backup-status.json"
+
+    backup_postgres(cfg, runner=runner, now=lambda: NOW)
+    assert runner.commands == []
+    assert json.loads(status_path.read_text())["status"] == "paused"
+
+    marker.unlink()
+    backup_postgres(cfg, runner=runner, now=lambda: NOW)
+    assert runner.commands == [PG_DUMP_COMMAND]
+    assert json.loads(status_path.read_text())["status"] == "succeeded"
 
 
 def test_subprocess_file_output_is_private_from_creation(tmp_path: Path) -> None:
@@ -426,6 +509,25 @@ def test_backup_rejects_overlapping_process_without_touching_status(
 
     assert runner.commands == []
     assert not (cfg.state_root / "backup-status.json").exists()
+
+
+def test_paused_backup_respects_existing_backup_lock(tmp_path: Path) -> None:
+    cfg = config(tmp_path)
+    cfg.state_root.mkdir()
+    cfg.backup_root.mkdir()
+    (cfg.state_root / "intake-paused.json").write_text('{"paused":true}')
+    status_path = cfg.state_root / "backup-status.json"
+    previous_status = b'{"status":"succeeded","sizeBytes":123}\n'
+    status_path.write_bytes(previous_status)
+    runner = RecordingRunner()
+
+    with (cfg.backup_root / ".backup.lock").open("wb") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(RuntimeError, match=r"^PostgreSQL backup is already running$"):
+            backup_postgres(cfg, runner=runner, now=lambda: NOW)
+        assert status_path.read_bytes() == previous_status
+        assert runner.commands == []
+        assert not (cfg.state_root / "operations.jsonl").exists()
 
 
 def test_safe_stop_disables_intake_before_worker_and_compose(tmp_path: Path) -> None:
@@ -812,6 +914,57 @@ def test_system_status_degrades_when_backup_metadata_has_no_dump(tmp_path: Path)
 
     assert status.backup_component.status == "degraded"
     assert status.last_backup_status == "missing"
+
+
+@pytest.mark.parametrize(
+    ("backup_age_hours", "dump_contents", "expected_health", "expected_detail"),
+    [
+        (36, b"PGDMPok", "normal", "within the configured age limit"),
+        (37, b"PGDMPok", "degraded", "older than the configured age limit"),
+        (1, None, "degraded", "missing or invalid"),
+        (1, b"damaged", "degraded", "missing or invalid"),
+        (None, None, "degraded", "missing or invalid"),
+    ],
+)
+def test_system_status_reports_paused_backup_and_previous_backup_health(
+    tmp_path: Path,
+    backup_age_hours: int | None,
+    dump_contents: bytes | None,
+    expected_health: str,
+    expected_detail: str,
+) -> None:
+    cfg = config(tmp_path)
+    cfg.state_root.mkdir()
+    cfg.backup_root.mkdir()
+    dump = cfg.backup_root / "legal-workbench-20260802T083000Z.dump"
+    if dump_contents is not None:
+        dump.write_bytes(dump_contents)
+    previous_at = NOW - timedelta(hours=backup_age_hours) if backup_age_hours is not None else None
+    metadata: dict[str, object] = {
+        "status": "paused", "reason": "MANUAL_SAFE_STOP", "pausedAt": NOW.isoformat()
+    }
+    if previous_at is not None:
+        metadata.update({
+            "lastSuccessfulAt": previous_at.isoformat(),
+            "lastSuccessfulFileName": dump.name,
+            "lastSuccessfulSizeBytes": 7,
+        })
+    (cfg.state_root / "backup-status.json").write_text(json.dumps(metadata))
+    service = SystemStatusService(
+        operations_state_root=cfg.state_root,
+        backup_root=cfg.backup_root,
+        attachment_root=cfg.attachment_root,
+        minimum_disk_free_bytes=1,
+        backup_max_age_hours=36,
+    )
+
+    status = service._local_operations_status(NOW)
+
+    assert status.last_backup_at == previous_at
+    assert status.last_backup_status == "paused"
+    assert status.backup_component.status == expected_health
+    assert "paused by manual safe stop" in status.backup_component.detail
+    assert expected_detail in status.backup_component.detail
 
 
 def test_system_status_rejects_backup_with_invalid_custom_dump_header(

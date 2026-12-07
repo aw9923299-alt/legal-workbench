@@ -381,7 +381,24 @@ class SystemStatusService:
             effective_backup_status = "missing"
         elif backup_status == "succeeded" and backup_stale:
             effective_backup_status = "stale"
-        if (
+        if effective_backup_status == "paused":
+            if last_backup_at is None or not backup_file_valid:
+                backup_health = "degraded"
+                backup_detail = "The last successful backup is missing or invalid."
+            elif backup_stale:
+                backup_health = "degraded"
+                backup_detail = "The last successful backup is older than the configured age limit."
+            else:
+                backup_health = "normal"
+                backup_detail = (
+                    "The last successful backup is valid and within the configured age limit."
+                )
+            backup_component = ComponentStatus(
+                backup_health,
+                f"PostgreSQL backup is paused by manual safe stop. {backup_detail}",
+                _parse_datetime(backup.get("pausedAt")) or last_backup_at or now,
+            )
+        elif (
             effective_backup_status == "succeeded"
             and last_backup_at is not None
         ):

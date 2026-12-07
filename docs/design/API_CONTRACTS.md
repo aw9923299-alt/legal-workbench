@@ -127,6 +127,8 @@ POST /api/v1/feishu/messages/:messageId/attachments/:attachmentId/analysis-autho
 
 `GET /api/v1/system/health` 与 `/system/metrics` 还返回 `pendingRecovery`、磁盘总量/剩余量、附件用量/配额、最近备份时间/状态和最近唤醒检查时间。备份或磁盘元数据不可读时返回 `unknown/unavailable`，不得伪造正常；有效未来租约不计入 `pendingRecovery`。
 
+手动安全停机期间，`lastBackupStatus` 为 `paused`，`lastBackupAt` 保留最近成功备份时间。健康接口的 `components.backup` 说明暂停原因：最近成功文件有效且在配置的最大备份间隔内时为 `normal`，缺失、无效或超期时为 `degraded`，详情区分对应原因。
+
 ## 4. 消息候选接口
 
 ```http
