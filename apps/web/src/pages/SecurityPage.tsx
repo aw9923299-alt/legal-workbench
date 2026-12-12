@@ -1,6 +1,10 @@
-import { Card, Tag, Typography } from 'antd';
-import DataBoundaryBanner from '../components/DataBoundaryBanner';
+import { useQuery } from '@tanstack/react-query';
+import { Alert, Button, Card, Descriptions, Empty, Form, Input, Pagination, Select, Spin, Tag, Typography } from 'antd';
+import { useState } from 'react';
+import type { ReactNode } from 'react';
 import PageHeader from '../components/PageHeader';
+import { legalApi, ApiError } from '../services/api';
+import type { AuditEventFilters, DataBoundaries } from '../types/api';
 
 const { Paragraph, Text, Title } = Typography;
 
@@ -31,32 +35,200 @@ const codedBoundaries = [
   },
 ];
 
-const backendGaps = [
-  { title: '连接与授权范围', detail: '需要受控状态接口返回当前身份、授权对象、排除范围与查询时间。' },
-  { title: '同步与队列健康度', detail: '需要后端提供最近成功时间、失败原因、积压量与可追溯的 correlation ID。' },
-  { title: '审计事件查询', detail: '需要只读审计接口、分页与权限过滤；本页不生成示例事件冒充真实日志。' },
-  { title: '留存和删除策略', detail: '需要配置来源、实际生效值、变更记录与操作权限，不能只由前端开关表示。' },
-];
+const pageSize = 20;
+const componentLabels: Record<string, string> = {
+  fastapi: 'API', postgresql: 'PostgreSQL', redis: 'Redis', celery_worker: 'Worker',
+  celery_scheduler: 'Scheduler', disk: '磁盘', backup: '备份', feishu: '飞书',
+};
+const statusLabels: Record<string, string> = {
+  normal: '正常', degraded: '降级', unavailable: '不可用', not_configured: '未配置',
+  succeeded: '成功', paused: '已暂停', failed: '失败', stale: '已超期', missing: '缺失',
+  unknown: '未知', unapproved: '待批准', allowed: '允许', excluded: '排除',
+  connected: '已连接', refreshing: '刷新中', reauth_required: '需重新授权',
+  expired: '已过期', permission_missing: '缺少权限', revoked: '已撤销',
+};
+const formatTime = (value: string | null) => value ? new Date(value).toLocaleString('zh-CN') : '暂无记录';
+const flag = (value: boolean) => value ? '已启用' : '未启用';
+const formatBytes = (bytes: number) => bytes >= 1024 ** 3
+  ? `${(bytes / 1024 ** 3).toLocaleString('zh-CN')} GiB`
+  : `${(bytes / 1024 ** 2).toLocaleString('zh-CN')} MiB`;
+
+function StatRows({ rows }: { rows: [string, ReactNode][] }) {
+  return (
+    <Descriptions
+      size="small"
+      column={{ xs: 1, sm: 2, xl: 3 }}
+      items={rows.map(([label, children]) => ({ key: label, label, children }))}
+    />
+  );
+}
+
+function QueryFailure({ error, retry }: { error: unknown; retry: () => void }) {
+  const noAccess = error instanceof ApiError && [401, 403].includes(error.status);
+  return (
+    <Alert
+      type={noAccess ? 'warning' : 'error'}
+      showIcon
+      message={noAccess ? '没有访问权限' : '读取失败'}
+      description={noAccess ? '请确认当前会话有权查看系统审计。' : '暂时无法读取服务端记录。'}
+      action={<Button aria-label="重试" onClick={retry}>重试</Button>}
+    />
+  );
+}
+
+function ScopeCounts({ counts }: { counts: Record<string, number> }) {
+  return (
+    <span className="security-tags">
+      {Object.entries(counts).map(([name, count]) => (
+        <Tag key={name}>{statusLabels[name] ?? name} {count}</Tag>
+      ))}
+    </span>
+  );
+}
+
+function BoundarySnapshot({ data }: { data: DataBoundaries }) {
+  const { accessAndScopes: access, syncAndQueueHealth: sync, retentionAndGates: rules } = data;
+  return (
+    <div className="security-snapshots">
+      <Card title="连接与授权范围">
+        <StatRows rows={[
+          ['当前身份', access.actorId], ['身份来源', access.actorSource], ['运行环境', access.environment],
+          ['飞书接入', flag(access.enableRealFeishu)], ['飞书事件入口', access.feishuEventSource],
+          ['外发门禁', flag(access.enableExternalSend)],
+          ['接收私聊', flag(access.feishuReceiveDirectMessages)],
+          ['群聊仅提及', flag(access.feishuGroupMentionsOnly)],
+          ['指定群全量', flag(access.feishuConfiguredGroupAllMessages)],
+        ]} />
+        <div className="security-tag-row"><Text type="secondary">群聊范围</Text><ScopeCounts counts={access.feishuGroupScopeCounts} /></div>
+        <div className="security-tag-row"><Text type="secondary">个人授权</Text><ScopeCounts counts={access.feishuPersonalAuthorizationCounts} /></div>
+      </Card>
+      <Card title="同步与队列健康度">
+        <div className="security-tags">
+          {Object.entries(sync.components).map(([name, state]) => (
+            <Tag key={name} color={state === 'normal' ? 'green' : state === 'degraded' ? 'orange' : undefined}>
+              {componentLabels[name] ?? name} · {statusLabels[state] ?? state}
+            </Tag>
+          ))}
+        </div>
+        <StatRows rows={[
+          ['Outbox 待投递', sync.outboxPending ?? '未知'],
+          ['Outbox 未重排死信', sync.outboxDeadLetters ?? '未知'],
+          ['Agent 待恢复', sync.pendingRecovery ?? '未知'],
+          ['最近备份', `${formatTime(sync.lastBackupAt)} · ${statusLabels[sync.lastBackupStatus ?? 'unknown'] ?? sync.lastBackupStatus}`],
+          ['最近唤醒检查', formatTime(sync.lastWakeCheckAt)],
+          ['检查时间', formatTime(sync.observedAt)],
+        ]} />
+      </Card>
+      <Card title="生效留存与门禁策略">
+        <StatRows rows={[
+          ['备份保留', `${rules.backupRetentionDays} 天`], ['备份有效期', `${rules.backupMaxAgeHours} 小时`],
+          ['Codex 运行保留', `${rules.codexRunRetentionDays} 天`],
+          ['附件总配额', formatBytes(rules.attachmentQuotaBytes)], ['最小磁盘余量', formatBytes(rules.minimumDiskFreeBytes)],
+          ['知识单文件上限', formatBytes(rules.knowledgeImportMaxFileBytes)],
+          ['真实飞书', flag(rules.enableRealFeishu)], ['真实 Codex', flag(rules.enableRealCodex)],
+          ['允许外发', flag(rules.enableExternalSend)],
+          ['检索片段上限', rules.knowledgeBudget.maxChunks],
+          ['检索 Token 上限', rules.knowledgeBudget.maxTokens.toLocaleString('zh-CN')],
+          ['单片段 Token 上限', rules.knowledgeBudget.maxSingleChunkTokens.toLocaleString('zh-CN')],
+        ]} />
+      </Card>
+    </div>
+  );
+}
 
 export default function SecurityPage() {
+  const [form] = Form.useForm<AuditEventFilters>();
+  const [filters, setFilters] = useState<AuditEventFilters>({});
+  const [page, setPage] = useState(1);
+  const boundaries = useQuery({
+    queryKey: ['system', 'data-boundaries'],
+    queryFn: ({ signal }) => legalApi.getDataBoundaries(signal),
+    retry: false,
+  });
+  const events = useQuery({
+    queryKey: ['system', 'audit-events', filters, page],
+    queryFn: ({ signal }) => legalApi.listAuditEvents({ ...filters, limit: pageSize, offset: (page - 1) * pageSize }, signal),
+    retry: false,
+  });
+
+  function applyFilters(values: AuditEventFilters) {
+    setFilters({
+      aggregateType: values.aggregateType?.trim() || undefined,
+      eventType: values.eventType?.trim() || undefined,
+      actorId: values.actorId?.trim() || undefined,
+      correlationId: values.correlationId?.trim() || undefined,
+    });
+    setPage(1);
+  }
+
+  const aggregateTypes = boundaries.data?.auditSummary.aggregateTypes ?? [];
+  const auditSummary = boundaries.isError ? undefined : boundaries.data?.auditSummary;
+
   return (
     <div className="page data-boundaries-page">
-      <PageHeader
-        eyebrow="系统与审计"
-        title="数据边界"
-        description="区分已经落实的产品约束、尚未接入的运行状态，以及需要后端提供的可验证证据。"
-      />
-      <DataBoundaryBanner
-        className="data-boundary-banner--mobile-detail"
-        variant="pending"
-        title="未接入运行状态接口"
-        description="当前连接、授权范围、同步健康度和审计事件数量均不可从本页面验证。"
-      />
+      <PageHeader eyebrow="系统与审计" title="数据边界" description="查看服务端当前的权限、留存策略和审计记录。" />
+      {boundaries.isPending ? <div className="security-loading" role="status"><Spin size="small" /> 正在读取数据边界</div>
+        : boundaries.isError ? <QueryFailure error={boundaries.error} retry={() => void boundaries.refetch()} />
+        : <BoundarySnapshot data={boundaries.data} />}
+
+      <section className="boundary-section" aria-labelledby="audit-events-title">
+        <div className="boundary-section-heading">
+          <Title id="audit-events-title" level={3}>只读审计事件记录</Title>
+          {auditSummary && <Text type="secondary">全部 {auditSummary.total} 条 · 最近 {formatTime(auditSummary.latestAt)}</Text>}
+        </div>
+        <Card className="security-audit-card">
+          <Form form={form} layout="vertical" className="security-audit-form" onFinish={applyFilters}>
+            <Form.Item name="aggregateType" label="聚合类型">
+              <Select allowClear aria-label="聚合类型" placeholder="全部类型" options={aggregateTypes.map(value => ({ value, label: value }))} />
+            </Form.Item>
+            <Form.Item name="eventType" label="事件类型"><Input maxLength={120} /></Form.Item>
+            <Form.Item name="actorId" label="Actor"><Input maxLength={160} /></Form.Item>
+            <Form.Item name="correlationId" label="Correlation ID"><Input maxLength={80} /></Form.Item>
+            <div className="security-audit-actions">
+              <Button type="primary" htmlType="submit">应用筛选</Button>
+              <Button aria-label="清空" onClick={() => { form.resetFields(); applyFilters({}); }}>清空</Button>
+              <Button aria-label="刷新" loading={events.isFetching || boundaries.isFetching} onClick={() => {
+                void events.refetch();
+                void boundaries.refetch();
+              }}>刷新</Button>
+            </div>
+          </Form>
+          {events.isPending ? <div className="security-loading" role="status"><Spin size="small" /> 正在读取审计事件</div>
+            : events.isError ? <QueryFailure error={events.error} retry={() => void events.refetch()} />
+            : <>
+                {events.data.items.length === 0
+                  ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="当前条件下没有审计事件" />
+                  : <ul className="security-event-list">{events.data.items.map(event => (
+                      <li key={event.id}>
+                        <div className="security-event-heading"><Text strong>{event.eventType}</Text><Tag>{event.aggregateType}</Tag></div>
+                        <Text type="secondary">{formatTime(event.createdAt)} · {event.actorId} · {event.actorSource}</Text>
+                        <Text type="secondary">Correlation ID · {event.correlationId}</Text>
+                        <details>
+                          <summary>事件详情</summary>
+                          <StatRows rows={[['事件 ID', event.id], ['聚合 ID', event.aggregateId]]} />
+                          <pre>{JSON.stringify(event.payload, null, 2)}</pre>
+                        </details>
+                      </li>
+                    ))}</ul>}
+                {events.data.total > 0 && (
+                  <Pagination
+                    size="small"
+                    current={page}
+                    pageSize={pageSize}
+                    total={events.data.total}
+                    showSizeChanger={false}
+                    showLessItems
+                    onChange={setPage}
+                    showTotal={(total) => `匹配 ${total} 条`}
+                  />
+                )}
+              </>}
+        </Card>
+      </section>
 
       <section className="boundary-section" aria-labelledby="coded-boundaries-title">
         <div className="boundary-section-heading">
           <Title id="coded-boundaries-title" level={3}>已在界面与代码中落实的边界</Title>
-          <Text type="secondary">以下是可从当前仓库行为核对的产品约束，不代表生产环境健康度。</Text>
         </div>
         <div className="boundary-capability-grid">
           {codedBoundaries.map((item) => (
@@ -68,21 +240,6 @@ export default function SecurityPage() {
               <Text strong>{item.statement}</Text>
               <Paragraph>{item.detail}</Paragraph>
             </Card>
-          ))}
-        </div>
-      </section>
-
-      <section className="boundary-section boundary-gap-section" aria-labelledby="backend-gaps-title">
-        <div className="boundary-section-heading">
-          <Title id="backend-gaps-title" level={3}>尚需后端支持</Title>
-          <Text type="secondary">接入前保持只读说明，不展示数量、健康度或成功记录。</Text>
-        </div>
-        <div className="boundary-gap-list">
-          {backendGaps.map((item) => (
-            <article className="boundary-gap-row" key={item.title}>
-              <div><Text strong>{item.title}</Text><Paragraph>{item.detail}</Paragraph></div>
-              <Tag color="gold">待接入</Tag>
-            </article>
           ))}
         </div>
       </section>

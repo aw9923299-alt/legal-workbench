@@ -5,7 +5,7 @@ from datetime import datetime
 from typing import Annotated
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request, Response
 
 from legal_workbench.agents.codex_health import CodexRuntimeHealthChecker
 from legal_workbench.api.auth import RequestActor
@@ -16,9 +16,23 @@ from legal_workbench.api.dependencies import (
     get_uow_factory,
 )
 from legal_workbench.api.schemas.base import ApiModel
+from legal_workbench.api.schemas.system_audit import (
+    AccessAndScopesResponse,
+    AuditEventsResponse,
+    AuditSummaryResponse,
+    DataBoundariesResponse,
+    KnowledgeBudgetResponse,
+    RetentionAndGatesResponse,
+    SyncAndQueueHealthResponse,
+)
 from legal_workbench.application.analysis_recovery import AnalysisRecoveryService
 from legal_workbench.config import Settings, get_settings
 from legal_workbench.domain.entities import AuditEvent, IdempotencyRecord
+from legal_workbench.infrastructure.system_audit import (
+    AuditFilters,
+    read_audit_events,
+    read_boundary_audit_facts,
+)
 from legal_workbench.infrastructure.system_status import SystemStatusService
 from legal_workbench.infrastructure.unit_of_work import SqlAlchemyUnitOfWorkFactory
 
@@ -159,6 +173,79 @@ async def system_metrics(
         if snapshot.metrics
         else None
     )
+
+
+@router.get("/data-boundaries", response_model=DataBoundariesResponse)
+async def data_boundaries(
+    response: Response,
+    actor: Annotated[RequestActor, Depends(get_request_actor)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> DataBoundariesResponse:
+    facts = await read_boundary_audit_facts()
+    snapshot = await _system_status_service(settings).snapshot()
+    metrics = snapshot.metrics
+    response.headers["Cache-Control"] = "no-store"
+    return DataBoundariesResponse(
+        access_and_scopes=AccessAndScopesResponse(
+            actor_id=actor.actor_id,
+            actor_source=actor.identity_source,
+            environment=settings.environment.value,
+            enable_real_feishu=settings.enable_real_feishu,
+            enable_external_send=settings.enable_external_send,
+            feishu_event_source=settings.feishu_event_source.value,
+            feishu_receive_direct_messages=settings.feishu_receive_direct_messages,
+            feishu_group_mentions_only=settings.feishu_group_mentions_only,
+            feishu_configured_group_all_messages=settings.feishu_configured_group_all_messages,
+            feishu_group_scope_counts=facts.feishu_group_scope_counts,
+            feishu_personal_authorization_counts=facts.personal_authorization_counts,
+        ),
+        sync_and_queue_health=SyncAndQueueHealthResponse(
+            observed_at=snapshot.generated_at,
+            components={name: component.status for name, component in snapshot.components.items()},
+            outbox_pending=metrics.outbox_pending if metrics else None,
+            outbox_dead_letters=metrics.outbox_dead_letters if metrics else None,
+            pending_recovery=metrics.pending_recovery if metrics else None,
+            last_backup_at=metrics.last_backup_at if metrics else None,
+            last_backup_status=metrics.last_backup_status if metrics else None,
+            last_wake_check_at=metrics.last_wake_check_at if metrics else None,
+        ),
+        retention_and_gates=RetentionAndGatesResponse(
+            backup_retention_days=settings.backup_retention_days,
+            backup_max_age_hours=settings.backup_max_age_hours,
+            codex_run_retention_days=settings.codex_run_retention_days,
+            attachment_quota_bytes=settings.feishu_attachment_total_quota_bytes,
+            minimum_disk_free_bytes=settings.minimum_disk_free_bytes,
+            knowledge_import_max_file_bytes=settings.knowledge_import_max_file_bytes,
+            knowledge_budget=KnowledgeBudgetResponse(
+                max_chunks=settings.legal_knowledge_max_chunks,
+                max_tokens=settings.legal_knowledge_max_tokens,
+                max_single_chunk_tokens=settings.legal_knowledge_max_single_chunk_tokens,
+            ),
+            enable_real_feishu=settings.enable_real_feishu,
+            enable_real_codex=settings.enable_real_codex,
+            enable_external_send=settings.enable_external_send,
+        ),
+        audit_summary=AuditSummaryResponse.model_validate(facts.audit_summary),
+    )
+
+
+@router.get("/audit-events", response_model=AuditEventsResponse)
+async def audit_events(
+    response: Response,
+    _actor: Annotated[RequestActor, Depends(get_request_actor)],
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    offset: Annotated[int, Query(ge=0, le=9_223_372_036_854_775_807)] = 0,
+    aggregate_type: Annotated[str | None, Query(alias="aggregateType", max_length=80)] = None,
+    event_type: Annotated[str | None, Query(alias="eventType", max_length=120)] = None,
+    actor_id: Annotated[str | None, Query(alias="actorId", max_length=160)] = None,
+    correlation_id: Annotated[str | None, Query(alias="correlationId", max_length=80)] = None,
+) -> AuditEventsResponse:
+    response.headers["Cache-Control"] = "no-store"
+    page = await read_audit_events(
+        AuditFilters(aggregate_type, event_type, actor_id, correlation_id),
+        limit=limit, offset=offset,
+    )
+    return AuditEventsResponse.model_validate(page)
 
 
 @router.post("/recover-pending-jobs", response_model=RecoverPendingJobsResponse)

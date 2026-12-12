@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -25,6 +26,7 @@ from typing import Protocol
 from uuid import UUID
 
 REAL_FEISHU_PHASE_DEFERRED = "REAL_FEISHU_PHASE_DEFERRED"
+MANUAL_SAFE_STOP = "MANUAL_SAFE_STOP"
 SENSITIVE_KEY = re.compile(
     r"(?:secret|token|password|api[_-]?key|authorization|credential)", re.IGNORECASE
 )
@@ -122,6 +124,18 @@ class BackupResult:
     size_bytes: int
     sha256: str
     completed_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class BackupPaused:
+    paused_at: datetime
+
+    def status_payload(self) -> dict[str, object]:
+        return {
+            "status": "paused",
+            "pausedAt": self.paused_at.isoformat(),
+            "reason": MANUAL_SAFE_STOP,
+        }
 
 
 class SubprocessRunner:
@@ -222,6 +236,18 @@ def _atomic_json(path: Path, payload: Mapping[str, object]) -> None:
         os.fsync(stream.fileno())
     os.chmod(temporary, 0o600)
     temporary.replace(path)
+
+
+def _read_regular_json(path: Path) -> dict[str, object]:
+    try:
+        flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+        with os.fdopen(os.open(path, flags), encoding="utf-8") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                return {}
+            value = json.load(stream)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+    return value if isinstance(value, dict) else {}
 
 
 def _append_operation_log(config: OpsConfig, event: Mapping[str, object]) -> None:
@@ -433,7 +459,7 @@ def backup_postgres(
     *,
     runner: Runner | None = None,
     now: Callable[[], datetime] = _utc_now,
-) -> BackupResult:
+) -> BackupResult | BackupPaused:
     config.backup_root.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(config.backup_root, 0o700)
     lock_path = config.backup_root / ".backup.lock"
@@ -454,23 +480,41 @@ def backup_postgres(
             os.close(descriptor)
 
 
+def _last_successful_backup(previous_status: Mapping[str, object]) -> dict[str, object]:
+    succeeded = previous_status.get("status") == "succeeded"
+    metadata: dict[str, object] = {}
+    for current_key, historical_key, expected_type in (
+        ("completedAt", "lastSuccessfulAt", str),
+        ("fileName", "lastSuccessfulFileName", str),
+        ("sizeBytes", "lastSuccessfulSizeBytes", int),
+        ("sha256", "lastSuccessfulSha256", str),
+    ):
+        value = previous_status.get(current_key if succeeded else historical_key)
+        if isinstance(value, expected_type) and not isinstance(value, bool):
+            metadata[historical_key] = value
+    return metadata
+
+
 def _backup_postgres_locked(
     config: OpsConfig,
     *,
     runner: Runner | None,
     now: Callable[[], datetime],
-) -> BackupResult:
+) -> BackupResult | BackupPaused:
+    status_path = config.state_root / "backup-status.json"
+    previous_status = _read_regular_json(status_path)
+    if _read_regular_json(config.state_root / "intake-paused.json").get("paused") is True:
+        paused = BackupPaused(now().astimezone(UTC))
+        _atomic_json(
+            status_path, {**_last_successful_backup(previous_status), **paused.status_payload()}
+        )
+        _append_operation_log(
+            config, {"event": "backup", "status": "paused", "reason": MANUAL_SAFE_STOP}
+        )
+        return paused
+
     active_runner = runner or SubprocessRunner(config.repository_root)
     completed_at = now()
-    status_path = config.state_root / "backup-status.json"
-    previous_status: dict[str, object] = {}
-    if status_path.is_file() and not status_path.is_symlink():
-        try:
-            value = json.loads(status_path.read_text(encoding="utf-8"))
-            if isinstance(value, dict):
-                previous_status = value
-        except (OSError, json.JSONDecodeError):
-            previous_status = {}
     timestamp = completed_at.strftime("%Y%m%dT%H%M%SZ")
     target = config.backup_root / f"legal-workbench-{timestamp}.dump"
     partial = config.backup_root / f".{target.name}.partial"
@@ -506,34 +550,13 @@ def _backup_postgres_locked(
         partial.replace(target)
     except Exception:
         partial.unlink(missing_ok=True)
-        last_successful_at = (
-            previous_status.get("completedAt")
-            if previous_status.get("status") == "succeeded"
-            else previous_status.get("lastSuccessfulAt")
-        )
-        last_successful_name = (
-            previous_status.get("fileName")
-            if previous_status.get("status") == "succeeded"
-            else previous_status.get("lastSuccessfulFileName")
-        )
-        last_successful_size = (
-            previous_status.get("sizeBytes")
-            if previous_status.get("status") == "succeeded"
-            else previous_status.get("lastSuccessfulSizeBytes")
-        )
-        failed_status: dict[str, object] = {
-            "status": "failed",
-            "failedAt": completed_at.isoformat(),
-        }
-        if isinstance(last_successful_at, str):
-            failed_status["lastSuccessfulAt"] = last_successful_at
-        if isinstance(last_successful_name, str):
-            failed_status["lastSuccessfulFileName"] = last_successful_name
-        if isinstance(last_successful_size, int):
-            failed_status["lastSuccessfulSizeBytes"] = last_successful_size
         _atomic_json(
             status_path,
-            failed_status,
+            {
+                **_last_successful_backup(previous_status),
+                "status": "failed",
+                "failedAt": completed_at.isoformat(),
+            },
         )
         raise
     cutoff = completed_at - timedelta(days=config.backup_retention_days)
@@ -679,7 +702,7 @@ def wake_check(
             "status": "paused",
             "completedAt": now().isoformat(),
             "realFeishuStarted": False,
-            "reason": "MANUAL_SAFE_STOP",
+            "reason": MANUAL_SAFE_STOP,
             "feishuReconcile": {
                 "state": "not_executed",
                 "errorCode": REAL_FEISHU_PHASE_DEFERRED,
@@ -988,7 +1011,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.command == "wake-check":
             result = wake_check(config)
         elif args.command == "backup":
-            result = asdict(backup_postgres(config))
+            backup = backup_postgres(config)
+            result = backup.status_payload() if isinstance(backup, BackupPaused) else asdict(backup)
         elif args.command == "diagnostics":
             result = {
                 "archive": str(
